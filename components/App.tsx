@@ -37,6 +37,7 @@ export default function App() {
   const [quoteErr, setQuoteErr] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const providerRef = useRef<any>(null);
+  const injectedRef = useRef(false);
   const decimalsRef = useRef<Record<string, number>>({});
 
   useEffect(() => {
@@ -87,6 +88,27 @@ export default function App() {
     }
   }
 
+  async function connectWallet() {
+    setBusy(true);
+    setError(null);
+    try {
+      const eth = (window as any).ethereum;
+      if (!eth) throw new Error("No wallet found. Open this page inside the Phantom or Coinbase Wallet app browser.");
+      const accounts = (await eth.request({ method: "eth_requestAccounts" })) as string[];
+      try {
+        await eth.request({ method: "wallet_switchEthereumChain", params: [{ chainId: "0x2105" }] });
+      } catch {}
+      providerRef.current = eth;
+      injectedRef.current = true;
+      setAddress(accounts[0]);
+      await loadBalances(accounts[0]);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Wallet connection failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   // Refresh the quote whenever the stock or amount changes.
   useEffect(() => {
     setQuote(null);
@@ -112,9 +134,21 @@ export default function App() {
     setError(null);
     try {
       const calls = await buildCalls(quote, buying.address, address);
-      const params: any = { version: "2.0.0", from: address, chainId: "0x2105", atomicRequired: true, calls };
-      if (PAYMASTER) params.capabilities = { paymasterService: { url: PAYMASTER } };
-      await providerRef.current.request({ method: "wallet_sendCalls", params: [params] });
+      if (injectedRef.current) {
+        // Normal wallet: two separate approvals (allow USDC, then swap).
+        for (let i = 0; i < calls.length; i++) {
+          setStatus(i === 0 ? "Step 1 of 2: allow USDC in your wallet..." : "Step 2 of 2: confirm the swap...");
+          const hash = await providerRef.current.request({
+            method: "eth_sendTransaction",
+            params: [{ from: address, to: calls[i].to, data: calls[i].data, value: "0x0" }],
+          });
+          await client.waitForTransactionReceipt({ hash });
+        }
+      } else {
+        const params: any = { version: "2.0.0", from: address, chainId: "0x2105", atomicRequired: true, calls };
+        if (PAYMASTER) params.capabilities = { paymasterService: { url: PAYMASTER } };
+        await providerRef.current.request({ method: "wallet_sendCalls", params: [params] });
+      }
       setStatus("Sent! Your balance will update in a few seconds.");
       setTimeout(() => loadBalances(address), 8000);
     } catch (e) {
@@ -140,9 +174,14 @@ export default function App() {
       )}
 
       {!address ? (
-        <button style={btn} onClick={signIn} disabled={busy}>
-          {busy ? "Opening passkey..." : "Sign in with passkey"}
-        </button>
+        <>
+          <button style={btn} onClick={signIn} disabled={busy}>
+            {busy ? "Opening..." : "Sign in with passkey"}
+          </button>
+          <button style={{ ...btn, marginTop: 10, background: "#252a45" }} onClick={connectWallet} disabled={busy}>
+            Use my wallet (Phantom / Coinbase Wallet)
+          </button>
+        </>
       ) : (
         <div style={{ ...card, ...muted, fontSize: 13, wordBreak: "break-all" }}>
           Account {address}
